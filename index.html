@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AQUARIUM · WebGL2 SDF Fish</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #04070a; overflow: hidden;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #gl { display: block; width: 100vw; height: 100vh; }
+  #hud {
+    position: fixed; left: 50%; transform: translateX(-50%); bottom: 14px;
+    display: flex; gap: 8px; align-items: center;
+    padding: 9px 12px; border: 1px solid rgba(0,255,180,.22); border-radius: 11px;
+    background: rgba(2,14,12,.62); backdrop-filter: blur(10px);
+    color: #9fffe0; font-size: 12px; letter-spacing: .04em;
+  }
+  #hud button {
+    background: #04140f; color: #7dffd0; border: 1px solid rgba(26,255,160,.35);
+    border-radius: 8px; padding: 7px 12px; font: inherit; cursor: pointer;
+  }
+  #hud button:disabled { opacity: .34; cursor: default; }
+  #err {
+    position: fixed; inset: 0; display: none; padding: 22px; overflow: auto;
+    background: rgba(24,0,8,.92); color: #ff9a9a; font-size: 12px;
+    white-space: pre-wrap; z-index: 9; line-height: 1.45;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hud">
+  <button id="rec">● REC 10s</button>
+  <button id="dl" disabled>⤓ WEBM</button>
+  <span id="stat">init…</span>
+</div>
+<pre id="err"></pre>
+
+<script src="recorder.js"></script>
+
+<script id="vs-src" type="x-shader/x-vertex">
+#version 300 es
+in vec2 aPos;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
+</script>
+
+<script id="fs-src" type="x-shader/x-fragment">
+#version 300 es
+precision highp float;
+
+out vec4 fragColor;
+
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec3  uCamPos;
+uniform vec3  uCamTgt;
+uniform vec4  uFish[8];      /* xyz = позиция, w = фаза */
+uniform vec4  uFishFwd[8];   /* xyz = направление, w = скорость */
+uniform int   uFishCount;
+
+/* ---- сцена ---- */
+const vec3  FOGCOL = vec3(0.045, 0.145, 0.175);
+const vec3  SUNC   = vec3(1.000, 0.920, 0.760);
+const vec3  SUNDIR = vec3(0.1775, 0.8068, 0.0807);
+const float ZGLASS = 5.0;
+
+/* ================= hash / noise ================= */
+float hash31(vec3 p) {
+  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yzx + 33.33);
+  return fract((p.x + p.y) * p.z);
+}
+
+float vnoise(vec3 p) {
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(mix(hash31(i + vec3(0.0, 0.0, 0.0)), hash31(i + vec3(1.0, 0.0, 0.0)), f.x),
+        mix(hash31(i + vec3(0.0, 1.0, 0.0)), hash31(i + vec3(1.0, 1.0, 0.0)), f.x), f.y),
+    mix(mix(hash31(i + vec3(0.0, 0.0, 1.0)), hash31(i + vec3(1.0, 0.0, 1.0)), f.x),
+        mix(hash31(i + vec3(0.0, 1.0, 1.0)), hash31(i + vec3(1.0, 1.0, 1.0)), f.x), f.y),
+    f.z);
+}
+
+float fbm(vec3 p) {
+  float s = 0.0;
+  float a = 0.5;
+  for (int i = 0; i < 5; i++) {
+    s += a * vnoise(p);
+    p *= 2.03;
+    a *= 0.5;
+  }
+  return s;
+}
+
+/* ================= SDF helpers ================= */
+float smin(float a, float b, float k) {
+  float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+  return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+float sdSphere(vec3 p, float r) { return length(p) - r; }
+
+float sdEllipsoid(vec3 p, vec3 r) {
+  float k0 = length(p / r);
+  float k1 = length(p / (r * r));
+  return k0 * (k0 - 1.0) / max(k1, 1e-4);
+}
+
+/* дно из фрактального шума (не плоскость) */
+float sandH(vec2 xz) { return 0.34 * fbm(vec3(xz * 1.5, 7.3)); }
+
+float sdSand(vec3 p) { return (p.y - sandH(p.xz)) * 0.62; }
+
+/* ================= рыба ================= */
+float sdFish(vec3 p, vec4 f, vec4 fw) {
+  vec3 q = p - f.xyz;
+
+  vec3 fz = normalize(fw.xyz + vec3(0.0, 0.0, 1e-5));
+  vec3 fx = cross(vec3(0.0, 1.0, 0.0), fz);
+  if (dot(fx, fx) < 1e-6) fx = vec3(1.0, 0.0, 0.0);
+  fx = normalize(fx);
+  vec3 fy = cross(fz, fx);
+
+  vec3 l = vec3(dot(q, fx), dot(q, fy), dot(q, fz));
+
+  /* скелетная волна по телу */
+  l.x += 0.15 * sin(4.0 * l.z - 6.0 * uTime + f.w) * exp(-abs(l.z));
+
+  /* сужение тела к хвосту */
+  float taper = 1.0 - 0.55 * smoothstep(-0.35, 0.75, l.z);
+  vec3 rb = vec3(0.235 * taper, 0.275 * taper, 0.60);
+  float dBody = sdEllipsoid(l, rb);
+
+  /* плавник-хвост: сплющенный эллипсоид */
+  vec3 lt = l - vec3(0.0, 0.0, 0.66);
+  lt.x += 0.08 * sin(uTime * 7.0 + f.w);
+  float dTail = sdEllipsoid(lt, vec3(0.075, 0.175, 0.24));
+
+  float d = smin(dBody, dTail, 0.05);
+
+  /* глаз: вычитаем выемку */
+  float dEye = sdSphere(l - vec3(0.135, 0.075, 0.30), 0.052);
+  d = max(d, -dEye);
+
+  return d;
+}
+
+/* ================= map: vec2(расстояние, материал) ================= */
+vec2 map(vec3 p) {
+  float d = 1e5;
+  float m = 0.0;
+
+  float ds = sdSand(p);
+  if (ds < d) { d = ds; m = 1.0; }
+
+  for (int i = 0; i < 8; i++) {
+    if (i >= uFishCount) break;
+    vec4 f = uFish[i];
+    if (length(p - f.xyz) > 1.40 + d) continue;
+    float df = sdFish(p, f, uFishFwd[i]);
+    if (df < d) { d = df; m = 2.0; }
+  }
+  return vec2(d, m);
+}
+
+vec3 calcNormal(vec3 p) {
+  const float e = 0.002;
+  vec2 h = vec2(e, 0.0);
+  return normalize(vec3(
+    map(p + h.xyy).x - map(p - h.xyy).x,
+    map(p + h.yxy).x - map(p - h.yxy).x,
+    map(p + h.yyx).x - map(p - h.yyx).x));
+}
+
+/* мягкая тень, k = 8 */
+float softshadow(vec3 ro, vec3 rd) {
+  float res = 1.0;
+  float t = 0.03;
+  for (int i = 0; i < 20; i++) {
+    float h = map(ro + rd * t).x;
+    res = min(res, 8.0 * h / t);
+    t += clamp(h, 0.03, 0.55);
+    if (res < 0.004 || t > 7.0) break;
+  }
+  return clamp(res, 0.0, 1.0);
+}
+
+/* AO по Калинову, 5 проб */
+float calcAO(vec3 p, vec3 n) {
+  float occ = 0.0;
+  float sca = 1.0;
+  for (int i = 0; i < 5; i++) {
+    float h = 0.012 + 0.11 * float(i) / 4.0;
+    float d = map(p + n * h).x;
+    occ += (h - d) * sca;
+    sca *= 0.85;
+  }
+  return clamp(1.0 - 2.1 * occ, 0.0, 1.0);
+}
+
+/* каустика: два слоя шума навстречу друг другу */
+float caustic(vec2 q, float t) {
+  float c1 = fbm(vec3(q * 3.0 + vec2(t * 0.35, -t * 0.22), t * 0.18));
+  float c2 = fbm(vec3(q * 4.2 - vec2(t * 0.24, t * 0.40), 3.10 + t * 0.14));
+  return pow(clamp(c1 * c2 * 2.6, 0.0, 1.0), 3.0);
+}
+
+/* god rays: узкие столбы света сверху, затухают вниз */
+float godRay(vec3 p) {
+  float L = 0.15 * pow(0.5 + 0.5 * sin(p.x * 2.0 + uTime * 0.3), 4.0);
+  float up = clamp((p.y + 0.3) / 3.4, 0.0, 1.0);
+  L *= 0.14 + 0.86 * up;
+  L *= 0.35 + 0.65 * vnoise(vec3(p.x * 1.3, p.y * 0.55 - uTime * 0.18, p.z * 1.1));
+  return L;
+}
+
+/* GGX / Cook-Torrance */
+float ggx(vec3 n, vec3 l, vec3 v, float rough) {
+  vec3 hv = normalize(l + v);
+  float a = max(rough * rough, 1e-3);
+  float ndh = max(dot(n, hv), 0.0);
+  float denom = ndh * ndh * (a * a - 1.0) + 1.0;
+  float D = (a * a) / (3.14159265 * denom * denom);
+  float ndl = max(dot(n, l), 0.0);
+  float ndv = max(dot(n, v), 0.001);
+  float k = a * 0.5;
+  float G = (ndl / (ndl * (1.0 - k) + k)) * (ndv / (ndv * (1.0 - k) + k));
+  float f0 = 0.04;
+  float F = f0 + (1.0 - f0) * pow(1.0 - max(dot(hv, v), 0.0), 5.0);
+  return (D * G * F) / max(4.0 * ndl * ndv, 1e-4) * ndl;
+}
+
+/* ================= материалы ================= */
+vec3 shadeSurface(vec3 p, vec3 n, float mat, vec3 rd) {
+  vec3 v = -rd;
+
+  if (mat < 1.5) {
+    /* песок + каустика */
+    float grain = vnoise(p * 9.0);
+    vec3 alb = mix(vec3(0.40, 0.36, 0.285), vec3(0.63, 0.585, 0.470), grain);
+    float dif = max(dot(n, SUNDIR), 0.0);
+    float sh = softshadow(p + n * 0.015, SUNDIR);
+    float ao = calcAO(p, n);
+    vec3 col = alb * (SUNC * dif * sh * 1.05 + vec3(0.17, 0.33, 0.39) * ao);
+    col += vec3(0.55, 0.86, 0.95) * caustic(p.xz, uTime) * dif * 1.15;
+    col += SUNC * ggx(n, SUNDIR, v, 0.46) * dif * sh * 0.45;
+    return col;
+  }
+
+  /* рыба: оранжево-серебристая, чешуя полосами */
+  float band = 0.5 + 0.5 * sin(p.z * 40.0 + fbm(p * 3.0) * 6.0);
+  vec3 alb = mix(vec3(0.78, 0.34, 0.115), vec3(0.83, 0.855, 0.895), band * 0.72);
+  float rough = mix(0.22, 0.40, band * 0.55);
+
+  float dif = max(dot(n, SUNDIR), 0.0);
+  float sh = softshadow(p + n * 0.015, SUNDIR);
+  float ao = calcAO(p, n);
+
+  vec3 col = alb * (SUNC * dif * sh * 1.10 + vec3(0.15, 0.29, 0.36) * ao);
+  col += SUNC * ggx(n, SUNDIR, v, rough) * 0.95;
+  col += SUNC * pow(max(dot(n, normalize(SUNDIR + v)), 0.0), 42.0) * 0.22;
+  return col;
+}
+
+/* ACES tone mapping */
+vec3 aces(vec3 c) {
+  return clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
+}
+
+/* ================= main ================= */
+void main() {
+  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / uRes.y;
+
+  vec3 ro = uCamPos;
+  vec3 ww = normalize(uCamTgt - ro);
+  vec3 uu = normalize(cross(vec3(0.0, 1.0, 0.0), ww));
+  vec3 vv = cross(ww, uu);
+  vec3 rd = normalize(uv.x * uu + uv.y * vv + 1.75 * ww);
+
+  /* Snell: вход в воду через переднее стекло */
+  float tG = (ZGLASS - ro.z) / min(rd.z, -1e-4);
+  tG = max(tG, 0.0);
+  vec3 pG = ro + rd * tG;
+  vec3 nG = vec3(0.0, 0.0, 1.0);
+  vec3 rdW = refract(rd, nG, 1.0 / 1.33);
+  if (dot(rdW, rdW) < 0.5) rdW = rd;
+
+  vec3 p = pG + rdW * 0.012;
+  float t = 0.0;
+  float mat = 0.0;
+  bool hit = false;
+
+  for (int i = 0; i < 96; i++) {
+    vec2 h = map(p);
+    if (h.x < 0.0015) { mat = h.y; hit = true; break; }
+    t += h.x;
+    p += rdW * h.x;
+    if (t > 26.0) break;
+    if (any(greaterThan(abs(p), vec3(9.0)))) break;
+  }
+
+  vec3 col;
+
+  if (hit) {
+    vec3 n = calcNormal(p);
+    col = shadeSurface(p, n, mat, rdW);
+
+    /* туман воды: плотность растёт с глубиной */
+    float dens = 0.085 * (1.0 + 0.40 * clamp(1.9 - p.y, 0.0, 2.8));
+    float F = 1.0 - exp(-t * dens);
+    vec3 fogc = FOGCOL * (0.60 + 0.40 * vnoise(vec3(p.xz * 1.2, uTime * 0.15)));
+    fogc += SUNC * godRay(p) * 1.15;
+    col = mix(col, fogc, clamp(F, 0.0, 0.93));
+  } else {
+    float far = min(t, 26.0);
+    col = FOGCOL * (0.50 + 0.50 * clamp(far / 26.0, 0.0, 1.0));
+    col += SUNC * godRay(pG + rdW * far * 0.45) * 1.30;
+  }
+
+  /* отражение на стекле (Френель, F0 = 0.04) */
+  vec3 refl = reflect(rd, nG);
+  vec3 room = mix(vec3(0.018, 0.024, 0.030), vec3(0.055, 0.050, 0.045),
+                  smoothstep(-0.35, 0.85, refl.y));
+  vec3 lampDir = normalize(vec3(-0.45, 0.55, -0.90));
+  room += vec3(1.0, 0.86, 0.62) * 0.22 * pow(max(dot(refl, lampDir), 0.0), 26.0);
+
+  float ct = clamp(dot(-rd, nG), 0.0, 1.0);
+  float F0 = 0.04;
+  float fres = F0 + (1.0 - F0) * pow(1.0 - ct, 5.0);
+  col = mix(col, room, clamp(fres, 0.0, 0.62));
+
+  /* post */
+  col = aces(col);
+  col = pow(col, vec3(1.0 / 2.2));
+  float vig = 1.0 - 0.42 * dot(uv * 0.70, uv * 0.70);
+  col *= clamp(vig, 0.0, 1.0);
+
+  fragColor = vec4(col, 1.0);
+}
+</script>
+
+<script>
+(function () {
+  "use strict";
+
+  var canvas = document.getElementById("gl");
+  var statEl = document.getElementById("stat");
+  var errEl  = document.getElementById("err");
+  var recBtn = document.getElementById("rec");
+  var dlBtn  = document.getElementById("dl");
+
+  var W = 1280, H = 720;
+  canvas.width = W;
+  canvas.height = H;
+
+  function showErr(msg) {
+    errEl.style.display = "block";
+    errEl.textContent = msg;
+  }
+
+  var gl = canvas.getContext("webgl2", {
+    antialias: false, alpha: false, depth: false, stencil: false,
+    powerPreference: "high-performance", preserveDrawingBuffer: true
+  });
+  if (!gl) { showErr("WebGL2 не поддерживается этим браузером."); return; }
+
+  var vsSrc = document.getElementById("vs-src").textContent.trim();
+  var fsSrc = document.getElementById("fs-src").textContent.trim();
+
+  function compile(type, src, label) {
+    var s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      var log = gl.getShaderInfoLog(s);
+      var lines = src.split("\n");
+      var numbered = lines.map(function (l, i) {
+        return (i + 1) + ": " + l;
+      }).join("\n");
+      showErr("SHADER " + label + " COMPILE ERROR:\n" + log + "\n\n--- source ---\n" + numbered);
+      return null;
+    }
+    return s;
+  }
+
+  var vs = compile(gl.VERTEX_SHADER, vsSrc, "VERTEX");
+  var fs = compile(gl.FRAGMENT_SHADER, fsSrc, "FRAGMENT");
+  if (!vs || !fs) return;
+
+  var prog = gl.createProgram();
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    showErr("PROGRAM LINK ERROR:\n" + gl.getProgramInfoLog(prog));
+    return;
+  }
+  gl.useProgram(prog);
+
+  /* full-screen quad */
+  var buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+    -1, -1, 1, -1, -1, 1,
+    -1, 1, 1, -1, 1, 1
+  ]), gl.STATIC_DRAW);
+
+  var aPos = gl.getAttribLocation(prog, "aPos");
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+  var U = {
+    res: gl.getUniformLocation(prog, "uRes"),
+    time: gl.getUniformLocation(prog, "uTime"),
+    camPos: gl.getUniformLocation(prog, "uCamPos"),
+    camTgt: gl.getUniformLocation(prog, "uCamTgt"),
+    fish: gl.getUniformLocation(prog, "uFish"),
+    fishFwd: gl.getUniformLocation(prog, "uFishFwd"),
+    fishCount: gl.getUniformLocation(prog, "uFishCount")
+  };
+
+  gl.viewport(0, 0, W, H);
+
+  /* ================= РЫБЫ: boids Рейнольдса на CPU ================= */
+  var NFISH = 7;
+  var fish = [];
+  for (var i = 0; i < NFISH; i++) {
+    fish.push({
+      p: [(Math.random() - 0.5) * 3.4, 0.9 + Math.random() * 1.9, (Math.random() - 0.5) * 5.4],
+      v: [(Math.random() - 0.5) * 0.6, (Math.random() - 0.5) * 0.15, (Math.random() - 0.5) * 0.6],
+      phase: Math.random() * 6.283185307
+    });
+  }
+
+  var fishData = new Float32Array(32);
+  var fwdData  = new Float32Array(32);
+
+  function stepFish(dt) {
+    var kSep = 1.70, rSep = 1.15;
+    var kAli = 0.95, kCoh = 0.75;
+    var kVmax = 1.30, kVmin = 0.42;
+
+    for (var i = 0; i < NFISH; i++) {
+      var a = fish[i];
+      var sep = [0, 0, 0], ali = [0, 0, 0], coh = [0, 0, 0], cnt = 0;
+
+      for (var j = 0; j < NFISH; j++) {
+        if (i === j) continue;
+        var b = fish[j];
+        var dx = a.p[0] - b.p[0];
+        var dy = a.p[1] - b.p[1];
+        var dz = a.p[2] - b.p[2];
+        var d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > 1e-6 && d2 < rSep * rSep) {
+          sep[0] += dx / d2; sep[1] += dy / d2; sep[2] += dz / d2;
+        }
+        ali[0] += b.v[0]; ali[1] += b.v[1]; ali[2] += b.v[2];
+        coh[0] += b.p[0]; coh[1] += b.p[1]; coh[2] += b.p[2];
+        cnt++;
+      }
+
+      var f = [0, 0, 0];
+      if (cnt > 0) {
+        f[0] = kSep * sep[0] + kAli * (ali[0] / cnt - a.v[0]) + kCoh * (coh[0] / cnt - a.p[0]);
+        f[1] = kSep * sep[1] + kAli * (ali[1] / cnt - a.v[1]) + kCoh * (coh[1] / cnt - a.p[1]);
+        f[2] = kSep * sep[2] + kAli * (ali[2] / cnt - a.v[2]) + kCoh * (coh[2] / cnt - a.p[2]);
+      }
+
+      /* стены аквариума — отталкивание пропорционально проникновению */
+      var WX = 3.30, WY0 = 0.55, WY1 = 3.05, WZ = 4.30;
+      if (a.p[0] < -WX) f[0] += (-WX - a.p[0]) * 7.0;
+      if (a.p[0] >  WX) f[0] -= (a.p[0] - WX) * 7.0;
+      if (a.p[1] < WY0) f[1] += (WY0 - a.p[1]) * 7.0;
+      if (a.p[1] > WY1) f[1] -= (a.p[1] - WY1) * 7.0;
+      if (a.p[2] < -WZ) f[2] += (-WZ - a.p[2]) * 7.0;
+      if (a.p[2] >  WZ) f[2] -= (a.p[2] - WZ) * 7.0;
+
+      a.v[0] += f[0] * dt;
+      a.v[1] += f[1] * dt;
+      a.v[2] += f[2] * dt;
+
+      var sp = Math.sqrt(a.v[0] * a.v[0] + a.v[1] * a.v[1] + a.v[2] * a.v[2]);
+      if (sp < 1e-4) sp = 1e-4;
+      var lim = sp;
+      if (lim > kVmax) lim = kVmax;
+      if (lim < kVmin) lim = kVmin;
+      var k = lim / sp;
+      a.v[0] *= k; a.v[1] *= k; a.v[2] *= k;
+
+      a.p[0] += a.v[0] * dt;
+      a.p[1] += a.v[1] * dt;
+      a.p[2] += a.v[2] * dt;
+    }
+  }
+
+  function packFish() {
+    for (var i = 0; i < NFISH; i++) {
+      var a = fish[i];
+      fishData[i * 4 + 0] = a.p[0];
+      fishData[i * 4 + 1] = a.p[1];
+      fishData[i * 4 + 2] = a.p[2];
+      fishData[i * 4 + 3] = a.phase;
+
+      var sp = Math.sqrt(a.v[0] * a.v[0] + a.v[1] * a.v[1] + a.v[2] * a.v[2]) || 1e-4;
+      fwdData[i * 4 + 0] = a.v[0] / sp;
+      fwdData[i * 4 + 1] = a.v[1] / sp;
+      fwdData[i * 4 + 2] = a.v[2] / sp;
+      fwdData[i * 4 + 3] = sp;
+    }
+  }
+
+  /* ================= КАМЕРА: 10-секундный dolly ================= */
+  var camTgt = [0, 1.7, 0];
+  var avgP = [0, 1.7, 0];
+
+  function ease(x) { return x * x * (3.0 - 2.0 * x); }
+
+  function updateCamera(t) {
+    var s = t / 10.0;
+    if (s < 0) s = 0;
+    if (s > 1) s = 1;
+    var e = ease(s);
+
+    var cx = -2.55 + 5.10 * e;
+    var cy = 1.72 + 0.20 * Math.sin(e * 3.14159265) + 0.05 * Math.sin(t * 0.7);
+    var cz = 8.05 - 0.75 * e;
+
+    /* цель — центр стаи с лагом */
+    var sx = 0, sy = 0, sz = 0;
+    for (var i = 0; i < NFISH; i++) {
+      sx += fish[i].p[0]; sy += fish[i].p[1]; sz += fish[i].p[2];
+    }
+    sx /= NFISH; sy /= NFISH; sz /= NFISH;
+
+    avgP[0] += (sx - avgP[0]) * 0.04;
+    avgP[1] += (sy - avgP[1]) * 0.04;
+    avgP[2] += (sz - avgP[2]) * 0.04;
+
+    camTgt[0] = avgP[0] * 0.55;
+    camTgt[1] = 1.55 + (avgP[1] - 1.55) * 0.45;
+    camTgt[2] = avgP[2] * 0.30;
+
+    return [cx, cy, cz];
+  }
+
+  /* ================= LOOP: delta time ================= */
+  var last = 0;
+  var simT = 0;
+  var frames = 0, fpsT = 0, fps = 0;
+  var recTime = 0;
+
+  function frame(now) {
+    if (!last) last = now;
+    var dt = (now - last) / 1000;
+    last = now;
+    if (!(dt > 0)) dt = 0;
+    if (dt > 0.05) dt = 0.05;
+
+    simT += dt;
+
+    stepFish(dt);
+    packFish();
+
+    var cam = updateCamera(simT);
+
+    gl.uniform2f(U.res, W, H);
+    gl.uniform1f(U.time, simT / 10.0 * 10.0);
+    gl.uniform3f(U.camPos, cam[0], cam[1], cam[2]);
+    gl.uniform3f(U.camTgt, camTgt[0], camTgt[1], camTgt[2]);
+    gl.uniform4fv(U.fish, fishData);
+    gl.uniform4fv(U.fishFwd, fwdData);
+    gl.uniform1i(U.fishCount, NFISH);
+
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    if (recording) {
+      recTime += dt;
+      statEl.textContent = "REC " + recTime.toFixed(1) + " / 10.0 s";
+      if (recTime >= 10.0) { recording = false; }
+    } else {
+      frames++;
+      fpsT += dt;
+      if (fpsT > 0.5) {
+        fps = Math.round(frames / fpsT);
+        frames = 0; fpsT = 0;
+        statEl.textContent = fps + " fps · t=" + simT.toFixed(1) + "s";
+      }
+    }
+
+    requestAnimationFrame(frame);
+  }
+
+  /* ================= запись WebM ================= */
+  var recording = false;
+  var recorder = null;
+
+  if (!window.CanvasRecorder || !window.CanvasRecorder.isSupported()) {
+    recBtn.disabled = true;
+    recBtn.textContent = "● REC (n/a)";
+  }
+
+  recBtn.addEventListener("click", function () {
+    if (recording) return;
+    recording = true;
+    recTime = 0;
+    dlBtn.disabled = true;
+    statEl.textContent = "REC 0.0 / 10.0 s";
+
+    recorder = new window.CanvasRecorder(canvas, { fps: 60 });
+    recorder.record(10, function (blob, err) {
+      recording = false;
+      if (err) { statEl.textContent = "rec error: " + err; return; }
+      var url = URL.createObjectURL(blob);
+      dlBtn.disabled = false;
+      dlBtn.onclick = function () {
+        var a = document.createElement("a");
+        a.href = url;
+        a.download = "aquarium.webm";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      };
+      statEl.textContent = "ready · " + Math.round(blob.size / 1024) + " KB";
+    });
+  });
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
